@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wackoband subs from ASS to SRT by roles</title>
+  <style>
+    body { margin: 0; padding: 24px 16px; font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e8ecf5; }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; }
+    p.sub { margin: 0 0 20px; color: #949db2; font-size: 14px; }
+    .drop { border: 2px dashed #2e3446; border-radius: 12px; background: #181b24; padding: 32px 16px; text-align: center; cursor: pointer; transition: .2s; }
+    .drop:hover, .drop.over { border-color: #6c7bff; background: #1e2330; }
+    .opts { display: flex; gap: 18px; flex-wrap: wrap; margin: 16px 0; font-size: 14px; color: #c3cad9; }
+    .opts label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .bar { display: flex; justify-content: space-between; align-items: center; margin: 20px 0 12px; flex-wrap: wrap; gap: 10px; }
+    .btn { background: #6c7bff; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    .btn:hover { background: #5666f5; }
+    .btn-sm { background: #262b38; padding: 7px 12px; font-size: 13px; }
+    .btn-sm:hover { background: #343b4d; }
+    .list { display: grid; gap: 8px; }
+    .item { display: flex; justify-content: space-between; align-items: center; background: #181b24; border: 1px solid #262b38; border-radius: 10px; padding: 10px 14px; }
+    .actor { font-weight: 600; }
+    .badge { background: #262b38; color: #a7b1c8; border-radius: 99px; padding: 2px 10px; font-size: 12px; margin-left: 8px; }
+    .warn { border-color: #b45309; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Wackoband subs from ASS to SRT by roles</h1>
+  <p class="sub">Загрузите .ass файл из Aegisub — получите готовые .srt файлы отдельно для каждого актёра.</p>
+
+  <label class="drop" id="drop">
+    <input type="file" id="fileInput" accept=".ass,.ssa" hidden />
+    <div style="font-size:16px;font-weight:600;margin-bottom:4px" id="fileLabel">Перетащите .ass файл сюда или нажмите для выбора</div>
+    <div style="font-size:13px;color:#949db2">Обработка происходит прямо в браузере</div>
+  </label>
+
+  <div class="opts">
+    <label><input type="checkbox" id="splitPlus" checked /> Дублировать совместные реплики («Актёр 1 + Актёр 2») обоим</label>
+    <label><input type="checkbox" id="stripTags" checked /> Удалять ASS-теги {…}</label>
+    <label><input type="checkbox" id="addActorPrefix" /> Добавлять имя актёра в текст SRT</label>
+  </div>
+
+  <div id="result" class="hidden">
+    <div class="bar">
+      <div id="summary" style="font-size:14px;color:#949db2"></div>
+      <button class="btn" id="zipBtn">Скачать всё одним ZIP-архивом</button>
+    </div>
+    <div class="list" id="actorList"></div>
+  </div>
+</div>
+
+<script>
+let lastContent = "", baseFileName = "subs", parsedActors = new Map();
+
+const drop = document.getElementById("drop");
+const fileInput = document.getElementById("fileInput");
+
+drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", e => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener("change", e => { if (e.target.files[0]) loadFile(e.target.files[0]); });
+["splitPlus", "stripTags", "addActorPrefix"].forEach(id =>
+  document.getElementById(id).addEventListener("change", () => { if (lastContent) processASS(lastContent); })
+);
+
+function loadFile(file) {
+  baseFileName = file.name.replace(/\.(ass|ssa)$/i, "");
+  document.getElementById("fileLabel").textContent = "Файл: " + file.name;
+  const reader = new FileReader();
+  reader.onload = e => { lastContent = e.target.result; processASS(lastContent); };
+  reader.readAsText(file, "UTF-8");
+}
+
+function assTimeToSrt(t) {
+  const m = t.trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{2})$/);
+  if (!m) return "00:00:00,000";
+  return m[1].padStart(2, "0") + ":" + m[2] + ":" + m[3] + "," + m[4] + "0";
+}
+
+function cleanText(txt, stripTags) {
+  let s = txt;
+  if (stripTags) s = s.replace(/\{[^}]*\}/g, "");
+  return s.replace(/\\N/g, "\n").replace(/\\n/g, "\n").replace(/\\h/g, " ").trim();
+}
+
+function safeFileName(name) {
+  return name.replace(/[\\/:*?"<>|]/g, "_").trim() || "Без_актёра";
+}
+
+function processASS(content) {
+  const splitPlus = document.getElementById("splitPlus").checked;
+  const stripTags = document.getElementById("stripTags").checked;
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+
+  let inEvents = false, fmt = ["Layer","Start","End","Style","Name","MarginL","MarginR","MarginV","Effect","Text"];
+  parsedActors = new Map();
+  let totalLines = 0;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^\[Events\]/i.test(line)) { inEvents = true; continue; }
+    if (/^\[.*\]$/.test(line)) { inEvents = false; continue; }
+    if (!inEvents) continue;
+
+    if (/^Format:/i.test(line)) {
+      fmt = line.slice(7).split(",").map(s => s.trim());
+      continue;
+    }
+    if (!/^Dialogue:/i.test(line)) continue;
+
+    const rest = line.slice(9).trimStart();
+    const parts = [];
+    let cur = "", commas = 0;
+    for (let i = 0; i < rest.length; i++) {
+      if ( rest[i] === "," && commas < fmt.length - 1 ) {
+        parts.push(cur); cur = ""; commas++;
+      } else {
+        cur += rest[i];
+      }
+    }
+    parts.push(cur);
+
+    const obj = {};
+    fmt.forEach((k, idx) => obj[k.toLowerCase()] = parts[idx] ?? "");
+
+    const text = cleanText(obj.text || "", stripTags);
+    if (!text) continue;
+
+    const start = assTimeToSrt(obj.start || "");
+    const end = assTimeToSrt(obj.end || "");
+    const rawActor = (obj.name || obj.actor || "").trim() || "Без_актёра";
+    const actors = splitPlus && rawActor.includes("+")
+      ? rawActor.split("+").map(a => a.trim()).filter(Boolean)
+      : [rawActor];
+
+    totalLines++;
+    for (const actor of actors) {
+      if (!parsedActors.has(actor)) parsedActors.set(actor, []);
+      parsedActors.get(actor).push({ start, end, text, actor });
+    }
+  }
+
+  renderList(totalLines);
+}
+
+function buildSrt(entries) {
+  const addPrefix = document.getElementById("addActorPrefix").checked;
+  return entries.map((e, i) => {
+    const body = addPrefix ? `[${e.actor}] ${e.text}` : e.text;
+    return `${i + 1}\r\n${e.start} --> ${e.end}\r\n${body}\r\n`;
+  }).join("\r\n");
+}
+
+function renderList(totalLines) {
+  const res = document.getElementById("result");
+  const list = document.getElementById("actorList");
+  const sum = document.getElementById("summary");
+  list.innerHTML = "";
+  res.classList.remove("hidden");
+
+  sum.textContent = `Найдено ролей: ${parsedActors.size} | Всего реплик: ${totalLines}`;
+
+  for (const [actor, entries] of parsedActors.entries()) {
+    const row = document.createElement("div");
+    row.className = "item" + (actor === "Без_актёра" ? " warn" : "");
+    row.innerHTML = `
+      <div><span class="actor"></span><span class="badge">${entries.length} репл.</span></div>
+      <button class="btn btn-sm">Скачать .srt</button>
+    `;
+    row.querySelector(".actor").textContent = actor;
+    row.querySelector("button").onclick = () => {
+      const blob = new Blob([buildSrt(entries)], { type: "text/plain;charset=utf-8" });
+      downloadBlob(blob, `${safeFileName(actor)}.srt`);
+    };
+    list.appendChild(row);
+  }
+}
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// Встроенный генератор ZIP с поддержкой кириллицы (UTF-8)
+const crcTable = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+document.getElementById("zipBtn").onclick = () => {
+  if (!parsedActors.size) return;
+  const enc = new TextEncoder();
+  const localParts = [], centralParts = [];
+  let offset = 0;
+
+  for (const [actor, entries] of parsedActors.entries()) {
+    const nameBytes = enc.encode(`${safeFileName(actor)}.srt`);
+    const dataBytes = enc.encode(buildSrt(entries));
+    const crc = crc32(dataBytes);
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lhv = new DataView(lh.buffer);
+    lhv.setUint32(0, 0x04034b50, true);
+    lhv.setUint16(4, 20, true);
+    lhv.setUint16(6, 0x0800, true); // UTF-8 flag
+    lhv.setUint32(14, crc, true);
+    lhv.setUint32(18, dataBytes.length, true);
+    lhv.setUint32(22, dataBytes.length, true);
+    lhv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const chv = new DataView(ch.buffer);
+    chv.setUint32(0, 0x02014b50, true);
+    chv.setUint16(4, 20, true);
+    chv.setUint16(6, 20, true);
+    chv.setUint16(8, 0x0800, true); // UTF-8 flag
+    chv.setUint32(16, crc, true);
+    chv.setUint32(20, dataBytes.length, true);
+    chv.setUint32(24, dataBytes.length, true);
+    chv.setUint16(28, nameBytes.length, true);
+    chv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+
+    localParts.push(lh, dataBytes);
+    centralParts.push(ch);
+    offset += lh.length + dataBytes.length;
+  }
+
+  const centralSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, parsedActors.size, true);
+  ev.setUint16(10, parsedActors.size, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+
+  const zipBlob = new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+  downloadBlob(zipBlob, `${baseFileName}_SRT_by_actors.zip`);
+};
+</script>
+</body>
+</html>
